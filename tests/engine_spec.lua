@@ -1211,3 +1211,88 @@ describe("review: aliases, locale, weights, no blocking", function()
     H.ok(#lines >= 6, "reports")
   end)
 end)
+
+-- the server's edit fits the text it was computed from and no other (needs xyno-rust with edit_guard)
+describe("edits and a buffer that moves on", function()
+  local SRC = { "use std::fmt::Debug;", "fn main() {}" }
+
+  --- "Remove all unused imports" for the `use` line as it was when asked; answers after `delay()`.
+  local function removal_server(buf, on_request)
+    local client = {
+      id = 4243,
+      name = "rust-analyzer",
+      offset_encoding = "utf-16",
+      request = function(_, _, params, cb)
+        local at
+        -- like rust-analyzer: offered for the whole file only
+        local whole = params.range["end"].line > params.range.start.line
+        for i, l in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+          if whole and l == SRC[1] then
+            at = i - 1
+          end
+        end
+        local result = at
+            and {
+              {
+                title = "Remove all unused imports",
+                kind = "quickfix",
+                edit = {
+                  changes = {
+                    [vim.uri_from_bufnr(buf)] = {
+                      {
+                        range = { start = { line = at, character = 0 }, ["end"] = { line = at + 1, character = 0 } },
+                        newText = "",
+                      },
+                    },
+                  },
+                },
+              },
+            }
+          or {}
+        vim.schedule(function()
+          on_request()
+          cb(nil, result)
+        end)
+      end,
+    }
+    stub(ca, "clients", function()
+      return { client }
+    end)
+  end
+
+  it("organize does not apply an assist the text has outrun, and asks again", function()
+    local buf = rust_buffer(SRC)
+    local typed = false
+    removal_server(buf, function()
+      if not typed then
+        typed = true
+        vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "// typed while the server worked" })
+      end
+    end)
+    local done
+    E.organize(buf, function(n)
+      done = n
+    end)
+    H.wait_for(function()
+      return done
+    end, 30000, "organize")
+    H.eq({ "// typed while the server worked", "fn main() {}" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+    H.eq(1, done)
+  end)
+
+  it("ImportName asks again when the buffer changed while the list was open", function()
+    need_ts()
+    local buf = rust_buffer({ "fn f() {", "    let _r: Rng = z();", "}" })
+    fake_server(buf, { Rng = { "x::Rng", "y::Rng" } })
+    vim.api.nvim_win_set_cursor(0, { 2, 12 })
+    stub(E, "select", function(items, _, on_choice)
+      vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "// arrived while choosing" })
+      on_choice(items[2])
+    end)
+    E.import_name()
+    H.wait_for(function()
+      return text(buf):find("use y::Rng;", 1, true)
+    end, 30000, "import")
+    H.match(text(buf), "// arrived while choosing", true)
+  end)
+end)

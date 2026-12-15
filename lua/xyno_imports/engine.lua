@@ -611,6 +611,7 @@ end
 function M.candidates_at(buf, pos, cb, diags, tries)
   tries = tries or 0
   local range = { start = { pos.row, pos.col }, ["end"] = { pos.row, pos.end_col or pos.col } }
+  local tick = vim.api.nvim_buf_get_changedtick(buf) -- the text the answer is computed from
   ca.request(buf, range, { diagnostics = diags, only = { "quickfix" } }, function(list, errs)
     if busy(errs) and tries < M.config.retries then
       return vim.defer_fn(function()
@@ -624,7 +625,7 @@ function M.candidates_at(buf, pos, cb, diags, tries)
       local path = M.import_path(a)
       if path and not have[path] then
         have[path] = true
-        out[#out + 1] = make_candidate(path, { action = a })
+        out[#out + 1] = make_candidate(path, { action = a, tick = tick })
       end
     end
     cb(out, errs and #out == 0 and tostring(errs[1].message or "request failed") or nil)
@@ -759,6 +760,11 @@ end
 
 -- ------------------------------------------------------------- applying
 
+--- xyno-rust refuses an action whose text has changed since it was asked for.
+local function outrun(err)
+  return tostring(err):find("changed", 1, true) ~= nil
+end
+
 --- Apply a candidate (a language server action or the source's own apply).
 --- cb(ok, err). opts.join: undojoin to the previous edit (one undo step).
 function M.apply_candidate(buf, cand, cb, opts)
@@ -767,6 +773,9 @@ function M.apply_candidate(buf, cand, cb, opts)
     return cb(false, "buffer is not modifiable")
   end
   if cand.action then
+    if cand.tick and cand.tick ~= vim.api.nvim_buf_get_changedtick(buf) then
+      return cb(false, "buffer changed meanwhile")
+    end
     local tick = vim.api.nvim_buf_get_changedtick(buf)
     return ca.resolve_async(cand.action, function(a, err)
       if not a then
@@ -1000,7 +1009,23 @@ function M.import_name(name)
           return
         end
         local cand = by_path[choice.path] or choice
-        M.apply_candidate(buf, cand, function(ok, err)
+        local asked_again = false
+        local function applied(ok, err)
+          if not ok and outrun(err) and not asked_again then
+            -- the buffer changed while the list was open: the choice stands, the edit is asked for anew
+            asked_again = true
+            local at = word_range(buf, name)
+            if at then
+              return M.candidates_at(buf, at, function(again)
+                for _, c in ipairs(again) do
+                  if c.path == cand.path then
+                    return M.apply_candidate(buf, c, applied)
+                  end
+                end
+                applied(false, err)
+              end)
+            end
+          end
           if ok then
             -- a crate-adding guess is not a settled choice
             if res.root and not cand.add_crate then
@@ -1010,7 +1035,8 @@ function M.import_name(name)
           else
             notify(("cannot import %s: %s"):format(cand.path, err or "failed"), vim.log.levels.WARN)
           end
-        end)
+        end
+        M.apply_candidate(buf, cand, applied)
       end)
     end,
   })
@@ -1110,6 +1136,7 @@ function M.organize(buf, cb)
       return finish("buffer is gone", vim.log.levels.WARN)
     end
     local only = { "quickfix", "refactor.rewrite", "source.organizeImports" }
+    local asked = vim.api.nvim_buf_get_changedtick(buf)
     ca.request(
       buf,
       r,
@@ -1120,7 +1147,7 @@ function M.organize(buf, cb)
             ask(r, tries + 1, k)
           end, M.config.retry_ms)
         end
-        k(list or {})
+        k(list or {}, asked)
       end
     )
   end
@@ -1142,7 +1169,7 @@ function M.organize(buf, cb)
         return vim.defer_fn(round, 800)
       end
       local r = ranges[i]
-      ask(r, 0, function(list)
+      ask(r, 0, function(list, asked)
         local matches = vim.tbl_filter(organize_match, list)
         local function try_action(j)
           local a = matches[j]
@@ -1154,7 +1181,13 @@ function M.organize(buf, cb)
             return try_action(j + 1)
           end
           local before = vim.api.nvim_buf_get_changedtick(buf)
-          ca.apply_async(a, function(ok)
+          if before ~= asked then
+            return round() -- typed meanwhile: ask for the assists of the text as it is now
+          end
+          ca.apply_async(a, function(ok, err)
+            if not ok and outrun(err) then
+              return round() -- typed meanwhile: ask for the assists of the text as it is now
+            end
             if not ok or vim.api.nvim_buf_get_changedtick(buf) == before then
               skipped[key] = true
               return try_action(j + 1)
